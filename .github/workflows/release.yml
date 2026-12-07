@@ -1,9 +1,12 @@
 name: Release
 
-# MANUAL TRIGGER ONLY - Creates a new GitHub Release with desktop app artifacts.
+# The release branch validates the Windows ZIP on push. Publication is manual only.
 # Go to Actions → Release → Run workflow → Enter version (e.g., 0.1.0)
 
 on:
+  push:
+    branches:
+      - release/v1.1.2
   workflow_dispatch:
     inputs:
       version:
@@ -27,8 +30,13 @@ jobs:
     steps:
       - name: Validate version format
         id: validate
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
+          VERSION="$REQUESTED_VERSION"
+          if [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]]; then
+            VERSION="1.1.2"
+          fi
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Invalid version format. Use semantic versioning (e.g., 0.1.0)"
             exit 1
@@ -39,7 +47,7 @@ jobs:
 
   build-desktop:
     needs: validate
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     permissions:
       contents: read
 
@@ -49,6 +57,15 @@ jobs:
       - uses: actions/setup-dotnet@v6.1.0
         with:
           global-json-file: global.json
+
+      - name: Test solution
+        run: dotnet test OpenSourceToolkit.Net.sln -c Release -p:UseLocalFlowery=false
+
+      - name: Verify resolved Magick.NET package
+        shell: pwsh
+        run: |
+          $assets = Get-Content OpenSourceToolkit.NET/obj/project.assets.json -Raw | ConvertFrom-Json
+          if ($assets.libraries.PSObject.Properties.Name -notcontains 'Magick.NET-Q8-AnyCPU/15.1.1') { throw 'Expected Magick.NET 15.1.1' }
 
       - name: Publish Desktop App (win-x64)
         shell: pwsh
@@ -69,6 +86,17 @@ jobs:
           $artifactName = "OpenSourceToolkit.NET-Desktop-Windows-x64"
           Compress-Archive -Path ./publish/* -DestinationPath "./$artifactName.zip"
 
+      - name: Verify desktop ZIP
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          Expand-Archive -Path ./OpenSourceToolkit.NET-Desktop-Windows-x64.zip -DestinationPath ./verify-zip
+          $exe = Get-Item ./verify-zip/OpenSourceToolkit.NET.exe
+          $expected = "$env:EXPECTED_VERSION.0"
+          if ($exe.VersionInfo.FileVersion -ne $expected) { throw "Unexpected file version: $($exe.VersionInfo.FileVersion)" }
+          Get-FileHash ./OpenSourceToolkit.NET-Desktop-Windows-x64.zip -Algorithm SHA256
+
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -77,6 +105,7 @@ jobs:
             ./OpenSourceToolkit.NET-Desktop-Windows-x64.zip
 
   publish:
+    if: github.event_name == 'workflow_dispatch'
     needs: [validate, build-desktop]
     runs-on: ubuntu-24.04
     permissions:
